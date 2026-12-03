@@ -17,3 +17,8 @@ output "dashboard_url" {
   description = "Golden Signals dashboard in the CloudWatch console."
   value       = "https://${var.region}.console.aws.amazon.com/cloudwatch/home?region=${var.region}#dashboards/dashboard/${module.monitoring.dashboard_name}"
 }
+
+output "self_heal_log_group" {
+  description = "CloudWatch log group of the self-heal Lambda."
+  value       = module.remediation.log_group_name
+}

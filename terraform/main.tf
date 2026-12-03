@@ -66,3 +66,15 @@ module "monitoring" {
   escalation_minutes      = var.escalation_minutes
   alert_email             = var.alert_email
 }
+
+module "remediation" {
+  source = "./modules/remediation"
+
+  name               = local.name
+  alarm_name         = module.monitoring.self_heal_alarm_name
+  asg_name           = module.app.asg_name
+  asg_arn            = module.app.asg_arn
+  alerts_topic_arn   = module.monitoring.alerts_topic_arn
+  alerts_kms_key_arn = module.monitoring.alerts_kms_key_arn
+  source_file        = "${path.root}/../remediation/handler.py"
+}
