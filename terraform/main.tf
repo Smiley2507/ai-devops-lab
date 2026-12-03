@@ -78,3 +78,12 @@ module "remediation" {
   alerts_kms_key_arn = module.monitoring.alerts_kms_key_arn
   source_file        = "${path.root}/../remediation/handler.py"
 }
+
+module "devops_guru" {
+  source = "./modules/devops-guru"
+  count  = var.enable_devops_guru ? 1 : 0
+
+  tag_key          = local.devops_guru_tag_key
+  tag_value        = var.project
+  alerts_topic_arn = module.monitoring.alerts_topic_arn
+}
