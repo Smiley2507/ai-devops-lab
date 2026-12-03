@@ -114,6 +114,7 @@ The lab provides two independent ML sources. See [ADR 0002](docs/adr/0002-devops
 - **CloudWatch anomaly detection**, which is always on. It learns the expected band for p90 latency and for target 5xx, and alarms when a value leaves that band. These alarms are the anomaly-correlation evidence when DevOps Guru is unavailable.
 
 `scripts/export-insights.sh` writes the following to `docs/insights/<timestamp>/`:
+- **`insight-summary.md`**: the simulated root-cause analysis. It merges the alarm transitions and the self-heal actions into one correlated timeline. It names the first anomalous signal and states the probable root cause: errors first means an application fault, latency first means saturation. It also records when the system recovered. This is the insight to hand in, whether or not DevOps Guru is available.
 - DevOps Guru insights, with their anomalies and recommendations, when DevOps Guru is enabled.
 - The state history of all four alarms.
 - The self-heal Lambda's action log.
