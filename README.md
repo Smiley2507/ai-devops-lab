@@ -7,7 +7,7 @@ TechStream wants a lower **Mean Time To Resolution (MTTR)**. This lab builds a s
 - **pages an engineer only if self-healing fails**, and
 - uses **ML anomaly detection** (Amazon DevOps Guru and CloudWatch anomaly detection) to correlate the symptoms.
 
-Everything is provisioned with Terraform and deployed by GitHub Actions.
+Everything is provisioned with Terraform. GitHub Actions lints, tests and security-scans every change.
 
 | Lab requirement | Implementation |
 |---|---|
@@ -43,13 +43,12 @@ app/app.py                  Buggy web server (stdlib Python) with /health and to
 remediation/handler.py      Self-heal Lambda (+ unit tests)
 scripts/chaos.sh            Fault injection + load generator
 scripts/export-insights.sh  Exports DevOps Guru insights and CloudWatch alarm history to docs/insights/
-bootstrap/                  One-off stack: S3 state bucket, GitHub OIDC provider, plan/apply roles
 terraform/                  Main stack (root module)
   modules/app/              ALB + ASG + launch template + chaos token
   modules/monitoring/       Dashboard, error-rate alarms, anomaly detection alarms, encrypted SNS topic
   modules/remediation/      EventBridge rule + self-heal Lambda + least-privilege IAM
   modules/devops-guru/      DevOps Guru resource collection + notification channel
-.github/workflows/          CI/CD and manual destroy pipelines
+.github/workflows/ci.yml    CI: lint, test and security scan
 docs/                       ADRs, diagrams, research notes, exported insights
 CONTEXT.md                  Glossary of the domain terms
 ```
@@ -119,77 +118,55 @@ The lab provides two independent ML sources. See [ADR 0002](docs/adr/0002-devops
 - The state history of all four alarms.
 - The self-heal Lambda's action log.
 
-## CI/CD pipeline
+## CI pipeline
 
 ![Pipeline](docs/diagrams/pipeline.png)
 
 > Source: [`docs/diagrams/pipeline.drawio`](docs/diagrams/pipeline.drawio)
 
-| Stage | Runs on | What it does |
-|---|---|---|
-| **Lint & test** | PR, push | `terraform fmt -check`, `validate` (both stacks), `tflint` with the AWS ruleset, `ruff`, the app self-test, Lambda unit tests, `bash -n` |
-| **Security scan** | PR, push | Checkov on Terraform and workflows; each skip is justified in [`.checkov.yaml`](.checkov.yaml) |
-| **Plan** | PR, push | Assumes the **read-only plan role** through OIDC and runs `terraform plan`. On a PR it posts the plan as a comment; on main it uploads the plan artifact |
-| **Apply** | push to `main` | Waits for approval on the `production` environment, assumes the **apply role** and applies the exact saved plan |
-| **Destroy** | manual | `workflow_dispatch` with the input `destroy`, gated by the `production` environment |
+GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) checks every pull request and every push to `main`. It never touches AWS, so it needs no credentials. Deployment is a deliberate manual step from your machine, using the sandbox credentials (see [Deployment](#deployment)).
 
-There are no long-lived AWS keys; GitHub authenticates with OIDC. The plan role is read-only and can be assumed from PRs and `main`. The apply role can only be assumed by jobs bound to the `production` environment. Its IAM rights are limited to resources prefixed `techstream-*`.
+| Job | What it does |
+|---|---|
+| **Lint & test** | `terraform fmt -check`, `terraform validate`, `tflint` with the AWS ruleset, `ruff`, the app self-test, the Lambda unit tests, `bash -n` on the scripts |
+| **Security scan** | Checkov on the Terraform and the workflow; each skip is justified in [`.checkov.yaml`](.checkov.yaml) |
 
 ## Security and best practices
 
 - **Network.** Instances run in private subnets with no public IP and no SSH (use SSM Session Manager). Their security group only accepts traffic from the ALB, and egress is limited to HTTPS. VPC flow logs are enabled.
 - **Instances.** IMDSv2 is required, EBS volumes are encrypted gp3, and the app runs as an unprivileged systemd user with `ProtectSystem=strict` and `NoNewPrivileges`.
-- **Encryption.** SNS is encrypted with a customer-managed KMS key that has rotation enabled. The state bucket is KMS-encrypted, versioned, TLS-only and blocks public access.
+- **Encryption.** SNS is encrypted with a customer-managed KMS key that has rotation enabled.
 - **Secrets.** The chaos token is a write-only, ephemeral value, so it is never stored in Terraform state.
 - **Pinned versions.**
   - Terraform `>= 1.11`, AWS provider `~> 6.0`.
   - Modules: vpc `~> 6.9`, alb `~> 10.5`, autoscaling `~> 9.3`.
   - Provider versions are locked in `.terraform.lock.hcl`.
-- **State.** The S3 backend uses native lockfile locking (`use_lockfile = true`), so no DynamoDB table is needed.
 
 ## Prerequisites
 
-- An AWS account and CLI credentials with admin rights, needed once for the bootstrap stack.
-- Terraform >= 1.11, AWS CLI v2 and `curl`.
-- A GitHub repository holding this code.
+- AWS sandbox credentials (temporary keys or SSO) with rights to create VPC, EC2, ELB, IAM roles, Lambda, CloudWatch, SNS, KMS, SSM and DevOps Guru resources.
+- Terraform >= 1.11, AWS CLI v2, `curl`.
 
 ## Deployment
 
-**1. Bootstrap** (once, run locally):
-
 ```bash
-cd bootstrap
-cp terraform.tfvars.example terraform.tfvars   # set github_repository = "owner/repo"
-terraform init && terraform apply
-```
+# 1. Point the CLI at the sandbox and check who you are
+export AWS_REGION=us-east-1          # plus the sandbox's AWS_ACCESS_KEY_ID / SECRET / SESSION_TOKEN
+aws sts get-caller-identity
 
-> If the account already has a GitHub OIDC provider, import it first:
-> `terraform import aws_iam_openid_connect_provider.github arn:aws:iam::<account>:oidc-provider/token.actions.githubusercontent.com`.
->
-> Repositories created after 2026-07-15 use an immutable-ID `sub` claim format. Check the `sub` your repo emits against the trust policy in `bootstrap/main.tf`.
+# 2. Check DevOps Guru is available in this account (an error means it is not, see "AI analysis")
+aws devops-guru describe-account-health
 
-**2. Configure GitHub** using the bootstrap outputs:
-
-| Where | Name | Value |
-|---|---|---|
-| Repository variable | `AWS_PLAN_ROLE_ARN` | `plan_role_arn` output |
-| Repository variable | `TF_STATE_BUCKET` | `state_bucket` output |
-| Repository variable | `ALERT_EMAIL` | on-call email address (optional) |
-| Environment `production` | required reviewers | yourself or your team |
-| Environment `production` variable | `AWS_APPLY_ROLE_ARN` | `apply_role_arn` output |
-
-**3. Deploy.** Open a PR to see the plan, then merge to `main` and approve the `production` deployment.
-
-To deploy from your machine instead:
-
-```bash
+# 3. Deploy
 cd terraform
-cp backend.hcl.example backend.hcl            # set bucket and region
-terraform init -backend-config=backend.hcl
-terraform apply -var alert_email=you@example.com
+terraform init
+terraform plan -out=tfplan -var alert_email=you@example.com   # add -var enable_devops_guru=false if step 2 failed
+terraform apply tfplan
 ```
 
 If you set an alert email, confirm the SNS subscription email you receive.
+
+> **State is kept locally** in `terraform/terraform.tfstate`. That is fine for a single-person lab. A shared or long-lived environment should use an S3 backend with `use_lockfile = true`.
 
 ## Running the lab
 
@@ -250,7 +227,7 @@ The main costs while the stack is up are:
 - two t3.micro instances;
 - DevOps Guru, billed per analyzed resource-hour.
 
-Destroy the stack when you are done, either with the **Destroy** workflow or with `terraform destroy`. Then destroy `bootstrap/` too, after emptying the state bucket.
+Destroy the stack when you are done: `terraform destroy` in `terraform/`, with the same `-var` values you applied with.
 
 ## Design decisions and limitations
 

@@ -21,9 +21,5 @@ skip-check:
   - CKV_AWS_117
   - CKV_AWS_116
   - CKV_AWS_272
-  # Terraform state bucket: access logs, event notifications and cross-region replication are out of scope for a lab.
-  - CKV_AWS_18
-  - CKV2_AWS_62
-  - CKV_AWS_144
   # False positive: the app security group is attached through the autoscaling module's launch template.
   - CKV2_AWS_5
