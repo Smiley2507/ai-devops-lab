@@ -7,7 +7,7 @@ TechStream wants a lower **Mean Time To Resolution (MTTR)**. This lab builds a s
 - **pages an engineer only if self-healing fails**, and
 - uses **ML anomaly detection** (Amazon DevOps Guru and CloudWatch anomaly detection) to correlate the symptoms.
 
-Everything is provisioned with Terraform. GitHub Actions lints, tests and security-scans every change.
+Everything is provisioned with Terraform.
 
 | Lab requirement | Implementation |
 |---|---|
@@ -119,19 +119,6 @@ The lab provides two independent ML sources. See [ADR 0002](docs/adr/0002-devops
 - The state history of all four alarms.
 - The self-heal Lambda's action log.
 
-## CI pipeline
-
-![Pipeline](docs/diagrams/pipeline.png)
-
-> Source: [`docs/diagrams/pipeline.drawio`](docs/diagrams/pipeline.drawio)
-
-GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) checks every pull request and every push to `main`. It never touches AWS, so it needs no credentials. Deployment is a deliberate manual step from your machine, using the sandbox credentials (see [Deployment](#deployment)).
-
-| Job | What it does |
-|---|---|
-| **Lint & test** | `terraform fmt -check`, `terraform validate`, `tflint` with the AWS ruleset, `ruff`, the app self-test, the Lambda unit tests, `bash -n` on the scripts |
-| **Security scan** | Checkov on the Terraform and the workflow; each skip is justified in [`.checkov.yaml`](.checkov.yaml) |
-
 ## Security and best practices
 
 - **Network.** Instances run in private subnets with no public IP and no SSH (use SSM Session Manager). Their security group only accepts traffic from the ALB, and egress is limited to HTTPS. VPC flow logs are enabled.
@@ -142,6 +129,7 @@ GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) checks e
   - Terraform `>= 1.11`, AWS provider `~> 6.0`.
   - Modules: vpc `~> 6.9`, alb `~> 10.5`, autoscaling `~> 9.3`.
   - Provider versions are locked in `.terraform.lock.hcl`.
+- **Automated checks.** A small GitHub Actions workflow ([`ci.yml`](.github/workflows/ci.yml)) runs on every push and pull request. It runs `terraform fmt`/`validate`, `tflint`, Checkov (each skip is justified in [`.checkov.yaml`](.checkov.yaml)), `ruff` and the Python tests. It never touches AWS; deployment stays a manual step (see [Deployment](#deployment)).
 
 ## Prerequisites
 
