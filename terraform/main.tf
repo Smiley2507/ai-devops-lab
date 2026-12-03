@@ -54,3 +54,15 @@ module "app" {
   app_source            = file("${path.root}/../app/app.py")
   tags                  = local.tags
 }
+
+module "monitoring" {
+  source = "./modules/monitoring"
+
+  name                    = local.name
+  alb_arn_suffix          = module.app.alb_arn_suffix
+  target_group_arn_suffix = module.app.target_group_arn_suffix
+  asg_name                = module.app.asg_name
+  error_rate_threshold    = var.error_rate_threshold
+  escalation_minutes      = var.escalation_minutes
+  alert_email             = var.alert_email
+}

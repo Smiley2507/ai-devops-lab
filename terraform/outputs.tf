@@ -12,3 +12,8 @@ output "asg_name" {
   description = "Name of the web server Auto Scaling group."
   value       = module.app.asg_name
 }
+
+output "dashboard_url" {
+  description = "Golden Signals dashboard in the CloudWatch console."
+  value       = "https://${var.region}.console.aws.amazon.com/cloudwatch/home?region=${var.region}#dashboards/dashboard/${module.monitoring.dashboard_name}"
+}
