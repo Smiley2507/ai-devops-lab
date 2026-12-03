@@ -1,0 +1,35 @@
+#!/bin/bash
+set -euo pipefail
+
+useradd --system --no-create-home --shell /sbin/nologin app || true
+install -d -m 0755 /opt/app
+echo '${app_source_b64}' | base64 -d > /opt/app/app.py
+
+token=$(aws ssm get-parameter --region '${region}' --name '${token_parameter}' \
+  --with-decryption --query Parameter.Value --output text)
+install -m 0600 /dev/null /etc/app.env
+printf 'CHAOS_TOKEN=%s\nPORT=%s\n' "$token" '${app_port}' > /etc/app.env
+
+cat > /etc/systemd/system/app.service <<'UNIT'
+[Unit]
+Description=TechStream web app
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=app
+EnvironmentFile=/etc/app.env
+ExecStart=/usr/bin/python3 /opt/app/app.py
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable --now app.service
