@@ -1,0 +1,264 @@
+# TechStream: a self-healing web service on AWS
+
+TechStream wants a lower **Mean Time To Resolution (MTTR)**. This lab builds a system that:
+
+- watches the four **Golden Signals** of a deliberately buggy web service,
+- detects incidents and **heals itself** (it restarts the service and scales out),
+- **pages an engineer only if self-healing fails**, and
+- uses **ML anomaly detection** (Amazon DevOps Guru and CloudWatch anomaly detection) to correlate the symptoms.
+
+Everything is provisioned with Terraform and deployed by GitHub Actions.
+
+| Lab requirement | Implementation |
+|---|---|
+| Deploy an app and monitor the Golden Signals | Python web server on an EC2 Auto Scaling group behind an ALB, with a CloudWatch dashboard for Latency, Traffic, Errors and Saturation |
+| Chaos script that spikes CPU or returns HTTP 500 | [`scripts/chaos.sh`](scripts/chaos.sh) turns on in-app fault modes and sends load |
+| Alarm on Error Rate > 5%, routed through EventBridge to a Lambda or SSM | CloudWatch metric-math alarm → EventBridge rule → Lambda → SSM Run Command (restart) and ASG scale-out |
+| AI analysis with DevOps Guru, plus an exported insight | DevOps Guru scoped by tag, CloudWatch anomaly detection, and [`scripts/export-insights.sh`](scripts/export-insights.sh) |
+
+---
+
+## Architecture
+
+![Architecture](docs/diagrams/architecture.png)
+
+> Source: [`docs/diagrams/architecture.drawio`](docs/diagrams/architecture.drawio). Open it in [draw.io](https://app.diagrams.net) and export it as PNG next to the source file.
+
+1. Users reach the **ALB** in the public subnets. The ALB forwards to **EC2 instances** in private subnets, managed by an **Auto Scaling group** (min 2, max 4).
+2. The ALB and EC2 metrics feed the **Golden Signals dashboard** and the alarms.
+3. When the **Error Rate** goes above 5% for 2 minutes, the self-heal alarm changes state. An **EventBridge** rule matches that change and invokes the **self-heal Lambda**.
+4. The Lambda takes three steps:
+   - It restarts `app.service` on every in-service instance through **SSM Run Command**. This clears the injected fault, because fault modes live only in process memory.
+   - It raises the ASG desired capacity by one, never past the maximum.
+   - It posts an audit message to **SNS**.
+5. If the Error Rate is still above 5% after **10 minutes**, the escalation alarm pages the on-call engineer through SNS.
+6. Two ML services correlate the anomalies:
+   - **CloudWatch anomaly detection** is always on.
+   - **DevOps Guru** is enabled when `enable_devops_guru = true`.
+
+## Repository layout
+
+```
+app/app.py                  Buggy web server (stdlib Python) with /health and token-guarded /chaos/* endpoints
+remediation/handler.py      Self-heal Lambda (+ unit tests)
+scripts/chaos.sh            Fault injection + load generator
+scripts/export-insights.sh  Exports DevOps Guru insights and CloudWatch alarm history to docs/insights/
+bootstrap/                  One-off stack: S3 state bucket, GitHub OIDC provider, plan/apply roles
+terraform/                  Main stack (root module)
+  modules/app/              ALB + ASG + launch template + chaos token
+  modules/monitoring/       Dashboard, error-rate alarms, anomaly detection alarms, encrypted SNS topic
+  modules/remediation/      EventBridge rule + self-heal Lambda + least-privilege IAM
+  modules/devops-guru/      DevOps Guru resource collection + notification channel
+.github/workflows/          CI/CD and manual destroy pipelines
+docs/                       ADRs, diagrams, research notes, exported insights
+CONTEXT.md                  Glossary of the domain terms
+```
+
+The VPC, ALB and Auto Scaling group use the community modules from [terraform-aws-modules](https://registry.terraform.io/namespaces/terraform-aws-modules). Everything else is a small local module, one per lab concern.
+
+## How it works
+
+### 1. Golden Signals
+
+The CloudWatch dashboard `techstream-golden-signals` has one widget per signal, plus an alarm status strip.
+
+| Signal | Metric(s) | Namespace |
+|---|---|---|
+| **Latency** | `TargetResponseTime` p50/p90/p99, plus the anomaly-detection band | `AWS/ApplicationELB` |
+| **Traffic** | `RequestCount` (Sum per minute) | `AWS/ApplicationELB` |
+| **Errors** | `HTTPCode_Target_5XX_Count`, `HTTPCode_ELB_5XX_Count`, and the **Error Rate %** | `AWS/ApplicationELB` |
+| **Saturation** | `CPUUtilization` per ASG, `GroupInServiceInstances`, `UnHealthyHostCount` | `AWS/EC2`, `AWS/AutoScaling` |
+
+The Error Rate is computed with CloudWatch metric math:
+
+```
+Error Rate (%) = 100 * (FILL(Target 5XX, 0) + FILL(ELB 5XX, 0)) / RequestCount
+```
+
+The 5xx metrics are only published when errors happen. `FILL(…, 0)` and `treat_missing_data = notBreaching` keep quiet minutes from counting as breaches.
+
+### 2. Anomaly injection (chaos)
+
+The app keeps its **fault mode** in memory. The `/chaos/*` endpoints change it, and they require the `X-Chaos-Token` header. The token is generated by Terraform as an ephemeral value, so it never enters the state file, and it is stored as an SSM `SecureString`.
+
+| Command | Effect |
+|---|---|
+| `chaos.sh errors <url>` | Every instance answers ~50% of `/` requests with HTTP 500 (`ERROR_RATE` overrides the share) |
+| `chaos.sh cpu <url> [s]` | Every instance burns all CPU cores for `s` seconds |
+| `chaos.sh reset <url>` | Clears all fault modes |
+
+After switching a mode on, the script sends steady traffic for the given duration, so the alarm has data to evaluate. It then prints a count of status codes.
+
+### 3. Alerting and self-healing
+
+```
+Error Rate > 5% (2 × 1 min)  ──►  EventBridge rule (aws.cloudwatch, "CloudWatch Alarm State Change", state=ALARM)
+                              ──►  Lambda techstream-self-heal
+                                    ├─ ssm:SendCommand AWS-RunShellScript "systemctl restart app.service"
+                                    ├─ autoscaling:SetDesiredCapacity desired+1 (capped at max)
+                                    └─ sns:Publish audit summary
+Error Rate > 5% (10 min)     ──►  SNS ──► on-call email   (self-heal did not work)
+```
+
+- **Heal first, page later.** Two alarms share the same expression, so engineers are only woken up when automation fails. See [ADR 0001](docs/adr/0001-heal-then-page.md).
+- **One heal at a time.** The Lambda has a reserved concurrency of 1, and EventBridge retries a failed invocation twice.
+- **Back to normal after the incident.** A target-tracking policy (CPU 70%) scales the ASG back in after the incident. Terraform ignores desired-capacity drift, so an apply never undoes a heal.
+- **Least privilege.** The Lambda can only send commands to instances tagged with this ASG's name, and only change this ASG.
+
+### 4. AI analysis
+
+> **Note:** AWS stopped onboarding new Amazon DevOps Guru customers on **2026-10-29**, and support ends on 2027-09-30 ([AWS notice](https://docs.aws.amazon.com/devops-guru/latest/userguide/devops-guru-end-of-support.html)).
+
+The lab provides two independent ML sources. See [ADR 0002](docs/adr/0002-devops-guru-behind-flag.md).
+
+- **DevOps Guru**, controlled by `enable_devops_guru` (default `true`). It analyzes only resources tagged `DevOps-Guru-App = techstream`, which covers the ALB, the ASG and the Lambda. Insights are sent to the SNS topic. If the account cannot enable it, set the variable to `false`.
+- **CloudWatch anomaly detection**, which is always on. It learns the expected band for p90 latency and for target 5xx, and alarms when a value leaves that band. These alarms are the anomaly-correlation evidence when DevOps Guru is unavailable.
+
+`scripts/export-insights.sh` writes the following to `docs/insights/<timestamp>/`:
+- DevOps Guru insights, with their anomalies and recommendations, when DevOps Guru is enabled.
+- The state history of all four alarms.
+- The self-heal Lambda's action log.
+
+## CI/CD pipeline
+
+![Pipeline](docs/diagrams/pipeline.png)
+
+> Source: [`docs/diagrams/pipeline.drawio`](docs/diagrams/pipeline.drawio)
+
+| Stage | Runs on | What it does |
+|---|---|---|
+| **Lint & test** | PR, push | `terraform fmt -check`, `validate` (both stacks), `tflint` with the AWS ruleset, `ruff`, the app self-test, Lambda unit tests, `bash -n` |
+| **Security scan** | PR, push | Checkov on Terraform and workflows; each skip is justified in [`.checkov.yaml`](.checkov.yaml) |
+| **Plan** | PR, push | Assumes the **read-only plan role** through OIDC and runs `terraform plan`. On a PR it posts the plan as a comment; on main it uploads the plan artifact |
+| **Apply** | push to `main` | Waits for approval on the `production` environment, assumes the **apply role** and applies the exact saved plan |
+| **Destroy** | manual | `workflow_dispatch` with the input `destroy`, gated by the `production` environment |
+
+There are no long-lived AWS keys; GitHub authenticates with OIDC. The plan role is read-only and can be assumed from PRs and `main`. The apply role can only be assumed by jobs bound to the `production` environment. Its IAM rights are limited to resources prefixed `techstream-*`.
+
+## Security and best practices
+
+- **Network.** Instances run in private subnets with no public IP and no SSH (use SSM Session Manager). Their security group only accepts traffic from the ALB, and egress is limited to HTTPS. VPC flow logs are enabled.
+- **Instances.** IMDSv2 is required, EBS volumes are encrypted gp3, and the app runs as an unprivileged systemd user with `ProtectSystem=strict` and `NoNewPrivileges`.
+- **Encryption.** SNS is encrypted with a customer-managed KMS key that has rotation enabled. The state bucket is KMS-encrypted, versioned, TLS-only and blocks public access.
+- **Secrets.** The chaos token is a write-only, ephemeral value, so it is never stored in Terraform state.
+- **Pinned versions.**
+  - Terraform `>= 1.11`, AWS provider `~> 6.0`.
+  - Modules: vpc `~> 6.9`, alb `~> 10.5`, autoscaling `~> 9.3`.
+  - Provider versions are locked in `.terraform.lock.hcl`.
+- **State.** The S3 backend uses native lockfile locking (`use_lockfile = true`), so no DynamoDB table is needed.
+
+## Prerequisites
+
+- An AWS account and CLI credentials with admin rights, needed once for the bootstrap stack.
+- Terraform >= 1.11, AWS CLI v2 and `curl`.
+- A GitHub repository holding this code.
+
+## Deployment
+
+**1. Bootstrap** (once, run locally):
+
+```bash
+cd bootstrap
+cp terraform.tfvars.example terraform.tfvars   # set github_repository = "owner/repo"
+terraform init && terraform apply
+```
+
+> If the account already has a GitHub OIDC provider, import it first:
+> `terraform import aws_iam_openid_connect_provider.github arn:aws:iam::<account>:oidc-provider/token.actions.githubusercontent.com`.
+>
+> Repositories created after 2026-07-15 use an immutable-ID `sub` claim format. Check the `sub` your repo emits against the trust policy in `bootstrap/main.tf`.
+
+**2. Configure GitHub** using the bootstrap outputs:
+
+| Where | Name | Value |
+|---|---|---|
+| Repository variable | `AWS_PLAN_ROLE_ARN` | `plan_role_arn` output |
+| Repository variable | `TF_STATE_BUCKET` | `state_bucket` output |
+| Repository variable | `ALERT_EMAIL` | on-call email address (optional) |
+| Environment `production` | required reviewers | yourself or your team |
+| Environment `production` variable | `AWS_APPLY_ROLE_ARN` | `apply_role_arn` output |
+
+**3. Deploy.** Open a PR to see the plan, then merge to `main` and approve the `production` deployment.
+
+To deploy from your machine instead:
+
+```bash
+cd terraform
+cp backend.hcl.example backend.hcl            # set bucket and region
+terraform init -backend-config=backend.hcl
+terraform apply -var alert_email=you@example.com
+```
+
+If you set an alert email, confirm the SNS subscription email you receive.
+
+## Running the lab
+
+```bash
+cd terraform
+URL=$(terraform output -raw app_url)
+export CHAOS_TOKEN=$(aws ssm get-parameter --name "$(terraform output -raw chaos_token_parameter)" \
+  --with-decryption --query Parameter.Value --output text)
+cd ..
+
+# 1. Baseline: let normal traffic flow so the anomaly-detection models learn the baseline
+./scripts/chaos.sh reset "$URL"
+# DevOps Guru also needs a few hours of normal traffic before it raises insights
+
+# 2. Incident: 50% HTTP 500s for 10 minutes
+./scripts/chaos.sh errors "$URL" 600
+
+# 3. Saturation: burn CPU for 5 minutes
+./scripts/chaos.sh cpu "$URL" 300
+```
+
+What to observe:
+
+1. **Dashboard** (`terraform output dashboard_url`): the Error Rate climbs above the 5% threshold line.
+2. After about 2 minutes, the alarm `techstream-error-rate-self-heal` goes to **ALARM**.
+3. The Lambda logs a line starting with `self-heal actions:`, showing the restarted instances and the capacity change.
+   - You can follow them with `aws logs tail /aws/lambda/techstream-self-heal --follow`.
+   - The same summary arrives by email.
+4. The Error Rate drops back to 0%, because the restart cleared the fault, and the ASG shows one extra instance.
+5. The anomaly alarms and DevOps Guru flag the correlated latency and 5xx anomalies.
+
+To export the evidence:
+
+```bash
+./scripts/export-insights.sh techstream 24   # → docs/insights/<timestamp>/
+```
+
+To test escalation, run `ERROR_RATE=0.5 ./scripts/chaos.sh errors "$URL" 900` and keep re-injecting after each heal. The escalation alarm should page after 10 minutes.
+
+## Configuration
+
+| Variable | Default | Description |
+|---|---|---|
+| `region` | `us-east-1` | Deployment region |
+| `project` | `techstream` | Name prefix and DevOps Guru tag value |
+| `instance_type` | `t3.micro` | Web server instance type |
+| `asg_min_size` / `asg_max_size` | `2` / `4` | Fleet bounds; self-heal never exceeds the max |
+| `allowed_ingress_cidrs` | `["0.0.0.0/0"]` | Who can reach the ALB |
+| `alert_email` | `""` | On-call email for escalations and audit messages |
+| `error_rate_threshold` | `5` | Error Rate (%) that defines an incident |
+| `escalation_minutes` | `10` | Minutes before paging a human |
+| `enable_devops_guru` | `true` | Turn off if DevOps Guru cannot be enabled in the account |
+
+## Cost and teardown
+
+The main costs while the stack is up are:
+- the NAT gateway and the ALB, about $1.60/day together;
+- two t3.micro instances;
+- DevOps Guru, billed per analyzed resource-hour.
+
+Destroy the stack when you are done, either with the **Destroy** workflow or with `terraform destroy`. Then destroy `bootstrap/` too, after emptying the state bucket.
+
+## Design decisions and limitations
+
+- [ADR 0001: heal first, page only if healing fails](docs/adr/0001-heal-then-page.md)
+- [ADR 0002: DevOps Guru behind a flag, CloudWatch anomaly detection always on](docs/adr/0002-devops-guru-behind-flag.md)
+- [Research notes](docs/research.md), with primary sources for the versions and APIs used.
+
+Known limitations of this lab:
+- **HTTP only.** The ALB has no TLS because the lab has no domain. Add an ACM certificate and an HTTPS listener for real traffic.
+- **Chaos toggles go through the ALB**, so `chaos.sh` repeats each toggle (`TOGGLE_REPEATS`, default 10) to reach every instance.
+- **The "root cause" is ML correlation, not true causality.** DevOps Guru and anomaly detection point to the correlated signals. The runbook action (restart and scale out) is fixed.
