@@ -6,7 +6,7 @@ from unittest import mock
 os.environ.update(ASG_NAME="asg", SNS_TOPIC_ARN="arn:aws:sns:us-east-1:111122223333:alerts")
 sys.modules["boto3"] = mock.MagicMock()
 
-import handler  # noqa: E402
+import handler
 
 EVENT = {"detail": {"alarmName": "techstream-error-rate-self-heal", "state": {"value": "ALARM", "reason": "x"}}}
 

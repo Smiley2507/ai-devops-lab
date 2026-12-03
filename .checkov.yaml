@@ -1,0 +1,29 @@
+framework:
+  - terraform
+  - github_actions
+skip-check:
+  # Registry modules are pinned by version constraint and .terraform.lock.hcl, not commit hash.
+  - CKV_TF_1
+  # Two AZs are sliced from the list, so new AZs never change the result.
+  - CKV_AWS_394
+  # Lab trade-offs: AWS-managed keys are used for the chaos token parameter and Lambda env vars (no secrets there),
+  # and log groups keep 7-14 days instead of 1 year to limit sandbox cost.
+  - CKV_AWS_337
+  - CKV_AWS_173
+  - CKV_AWS_158
+  - CKV_AWS_338
+  # Standard KMS key policy: the account root administers the key, services get scoped use.
+  - CKV_AWS_109
+  - CKV_AWS_111
+  - CKV_AWS_356
+  # Self-heal Lambda: only calls AWS APIs (no VPC needed), EventBridge retry policy handles failed invokes,
+  # code signing is out of scope for a lab.
+  - CKV_AWS_117
+  - CKV_AWS_116
+  - CKV_AWS_272
+  # Terraform state bucket: access logs, event notifications and cross-region replication are out of scope for a lab.
+  - CKV_AWS_18
+  - CKV2_AWS_62
+  - CKV_AWS_144
+  # False positive: the app security group is attached through the autoscaling module's launch template.
+  - CKV2_AWS_5
